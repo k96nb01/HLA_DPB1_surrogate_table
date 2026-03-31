@@ -1,0 +1,262 @@
+---
+format:
+  typst:
+    mainfont: "Arial"
+    fontsize: 10pt
+    margin:
+      x: .75in
+      y: .75in
+    include-in-header:
+        - text: |
+            /* Color links */
+            #show link: set text(fill: rgb(0, 0, 255))
+execute:
+  echo: false
+params:
+  IMGT_version: "3.62.0"
+---
+
+```{r}
+#| include: false
+# Load packages
+library(tidyverse)
+library(immunogenetr)
+library(HLAtools)
+library(gt)
+```
+
+```{r}
+#| include: false
+# Perform the protein alignment for the DPB1 locus using HLAtools
+DPB1_prot_alignment <- alignmentFull(
+  loci = "DPB1",
+  alignType = "prot",
+  version = params$IMGT_version
+) %>%
+  first() %>%
+  first() %>%
+  as_tibble() %>%
+  # Add "p" to beginning of the AA positions to make them easier to select.
+  rename_with(~ if_else(str_detect(., "[:digit:]$"), str_c("p", .), .))
+```
+
+```{r}
+#| include: false
+# Define the DPB1 HVRs
+HVR_A <- c("p8", "p9", "p11", "p12")
+HVR_B <- c("p33", "p35", "p36")
+HVR_C <- c("p55", "p56", "p57")
+HVR_D <- c("p65", "p66", "p69")
+HVR_E <- c("p72", "p73", "p76")
+HVR_F <- c("p84", "p85", "p86", "p87")
+HVR_exon_3 <- c("p96", "p170")
+
+# Generate a table of HVRs for all 2-field DPB1 alleles.
+(DPB1_HVRs_full <- DPB1_prot_alignment
+  # Keep only the first two-field allele
+  %>% slice_head(by = trimmed_allele)
+  # Add the HLA prefix to the names
+  %>% mutate(trimmed_allele = HLA_prefix_add(trimmed_allele))
+  # Keep only the positions encoding the HVRs
+  %>% select(trimmed_allele, all_of(c(HVR_A, HVR_B, HVR_C, HVR_D, HVR_E, HVR_F, HVR_exon_3)))
+)
+```
+
+```{r}
+#| include: false
+# Load the core DPB1 alleles
+(core_DPB1_1 <-  read_rds("core_DPB1_master.rds"))
+
+# Filter the full list of DPB1 with HVRs for the core list
+(DPB1_HVRs_core <- DPB1_HVRs_full
+ %>% filter(trimmed_allele %in% HLA_prefix_add(core_DPB1_1))
+ )
+```
+
+```{r}
+#| include: false
+# Create a list of most-closely aligning alleles for all alleles in IMGT version.
+
+(DPB1_surrogates <- DPB1_HVRs_full
+  %>% cross_join(DPB1_HVRs_core, suffix = c(".test", ".SAB"))
+  %>% {
+    # Combine all HVR position vectors into a single vector
+    all_positions <- c(HVR_A, HVR_B, HVR_C, HVR_D, HVR_E, HVR_F, HVR_exon_3)
+    # For each position, build a symbolic expression comparing the .SAB and .test columns
+    # e.g., p8 = p8.SAB == p8.test
+    # Uses rlang::expr() and sym() to create unevaluated expressions that will be
+    # evaluated later inside mutate()'s data mask context
+    comparisons <- all_positions %>%
+      set_names() %>%
+      map(~ rlang::expr(!!sym(str_c(.x, ".SAB")) == !!sym(str_c(.x, ".test"))))
+    # Splice all comparison expressions into mutate at once using !!!
+    mutate(., !!!comparisons, .after = trimmed_allele.test)
+  }
+    # First determine similarity to the three most-important HVRs (C(55), F(84) and Exon 3(96))
+  %>% mutate(primary_similarity = rowSums(across(c(p55, p56, p57, p84, p85, p86, p87, p96, p170))), .after = trimmed_allele.test)
+  # Determine similarity for just the 55 and 84 epitopes
+  %>% mutate(p55_p84_similarity = rowSums(across(c(p55, p56, p57, p84, p85, p86, p87))), .after = primary_similarity)
+  # Determine similarity for the rest of the positions
+  %>% mutate(secondary_similarity = rowSums(across(c(p8, p9, p11, p12, p33, p35, p36, p65, p66, p69, p72, p73, p76))), .after = p55_p84_similarity)
+  # Determine if any were perfect matches at the primary or secondary similarity
+  %>% mutate(
+    primary_match = primary_similarity == 9,
+    p55_p84_match = p55_p84_similarity == 7,
+    secondary_match = secondary_similarity == 13,
+    .after = secondary_similarity
+  )
+  # Keep alleles with the highest p55_p84_similarity
+  %>% slice_max(order_by = p55_p84_similarity, by = trimmed_allele.test, with_ties = TRUE)
+  # Record the surrogate alleles for just the p55 and p84 epitopes.
+  %>% group_by(trimmed_allele.test)
+  %>% arrange(desc(primary_similarity), desc(secondary_similarity), .by_group = TRUE)
+  %>% ungroup()
+  %>% mutate(trimmed_allele.SAB = HLA_prefix_remove(trimmed_allele.SAB))
+  %>% mutate(trimmed_allele.test = HLA_prefix_remove(trimmed_allele.test))
+  %>% mutate(two_epitope_surrogates = str_flatten(trimmed_allele.SAB, collapse = ", "), .by = trimmed_allele.test)
+  # Now keep alleles with the highest primary similarity
+  %>% slice_max(order_by = primary_similarity, by = trimmed_allele.test, with_ties = TRUE)
+  %>% select(trimmed_allele.test, trimmed_allele.SAB, primary_similarity:secondary_match, two_epitope_surrogates, p55.test, p56.test, p57.test, p84.test, p85.test, p86.test, p87.test, p96.test, p170.test)
+  # Record the three epitopes
+  %>% mutate(
+    ep_55 = str_c(p55.test, p56.test, p57.test),
+    ep_84 = str_c(p84.test, p85.test, p86.test, p87.test),
+    ep_96_170 = str_c(p96.test, "/", p170.test)
+    )
+  # Record the AB alleles for each test allele
+  %>% group_by(trimmed_allele.test)
+  %>% arrange(desc(secondary_similarity), .by_group = TRUE)
+  %>% ungroup()
+  %>% mutate(three_epitope_surrogates = str_flatten(trimmed_allele.SAB, collapse = ", "), .by = trimmed_allele.test)
+  %>% slice_head(by = trimmed_allele.test)
+  %>% select(trimmed_allele.test, p55_p84_match, primary_match, ep_55:ep_96_170, two_epitope_surrogates, three_epitope_surrogates)
+  # Filter out null alleles
+  %>% filter(!str_detect(trimmed_allele.test, "N$"))
+  # Arrange the alleles in numeric order
+  %>% mutate(first_field = as.numeric(str_extract(trimmed_allele.test, "[:digit:]+")))
+  %>% mutate(second_field = as.numeric(str_extract(trimmed_allele.test, "(?<=:)[:digit:]+")))
+  %>% arrange(first_field, second_field)
+  %>% select(-first_field, -second_field)
+  # # Only keep surrogates if they are exact matches
+  %>% mutate(three_epitope_surrogates = if_else(primary_match, three_epitope_surrogates, "No 3-epitope surrogates"))
+  # If there are no 3-epitope surrogates, but there are 2, list them.
+  %>% mutate(two_epitope_surrogates = case_when(
+    three_epitope_surrogates == "No 3-epitope surrogates" & p55_p84_match ~ two_epitope_surrogates,
+    three_epitope_surrogates == "No 3-epitope surrogates" & !p55_p84_match ~ "No 2-epitope surrogates",
+    .default = ""
+  ))
+  %>% select(trimmed_allele.test:ep_96_170, three_epitope_surrogates, two_epitope_surrogates)
+  )
+```
+
+```{=typst}
+#align(center)[
+  #text(14pt)[*DPB1 allele surrogates*]
+]
+```
+
+**IPD-IMGT/HLA version:** `r str_extract(params$IMGT_version, "[:digit:]+.[:digit:]+")`
+
+**Background:** DPB1 alleles have three variable regions that define the major functional antibody epitopes, as described in Morris et al. (PMID: 39277973). For DPB1 alleles that are not present on the single antigen bead (SAB) panel (see below for the core alleles, present on all SAB lots), it can be difficult to determine if antibodies will react. This table provides surrogates: alleles on the SAB panel that have the same functional epitopes. The surrogate alleles are listed in order of the closest match to the 3 functional epitopes, as well as closest to 4 additional variable regions described by  Laux et al. (PMID: 12792509). For many alleles, there are no 3-epitope matches, due either to the epitope or because sequence for that epitope is not known. For these alleles, surrogates that match at the 55 and 84 epitopes are provided.
+
+**Core SAB DPB1 alleles:** `r str_flatten(sort(HLA_prefix_remove(core_DPB1_1)), collapse = ", ")`
+
+**Note:** Amino acid sequences that do not correspond to the standard epitopes
+(55AAE, DED or DEE; 84DEAV, GGPM or VGPM; 96K/170I or R/T) are highlighted in
+[yellow]{style="background-color: #ffeb3b"}.
+Similarly, many of the 96/170 sequences are missing from the IMGT/HLA database,
+and will also be highlighted in
+[yellow]{style="background-color: #ffeb3b"}.
+Alleles that are present on the core SAB panel are highlighted in
+[green]{style="background-color: #90EE90"}.
+
+```{=typst}
+// Define reusable highlight styles with deeper color tones
+#let gray-note(gray)   = box(fill: rgb("#bdbdbd"), inset: 2pt, radius: 2pt)[gray]
+#let yellow-note(yellow) = box(fill: rgb("#ffeb3b"), inset: 2pt, radius: 2pt)[yellow]
+#let orange-note(orange) = box(fill: rgb("#ffb74d"), inset: 2pt, radius: 2pt)[orange]
+```
+
+```{r}
+#Table of DPB1 surrogates
+(DPB1_surrogates
+  %>% gt
+  %>% tab_header(title = "DPB1 alleles and SAB surrogates")
+  %>% cols_label(
+    trimmed_allele.test = "Allele",
+    ep_55 = "55 epi\u2060tope",
+    ep_84 = "84 epi\u2060tope",
+    ep_96_170 = "96/170 epitope",
+    p55_p84_match = "55/84 epitope match",
+    primary_match = "Three epitope match",
+    three_epitope_surrogates = "3-epitope surrogates",
+    two_epitope_surrogates = "2-epitope surrogates"
+  )
+  %>% tab_style(
+    style = cell_fill(color = "#ffeb3b"),
+    locations = cells_body(
+      columns = ep_55,
+      rows = !ep_55 %in% c("AAE", "DEE", "DED")
+    )
+    )
+  %>% tab_style(
+    style = cell_fill(color = "#ffeb3b"),
+    locations = cells_body(
+      columns = ep_84,
+      rows = !ep_84 %in% c("DEAV", "GGPM", "VGPM")
+    )
+    )
+  %>% tab_style(
+    style = cell_fill(color = "#ffeb3b"),
+    locations = cells_body(
+      columns = ep_96_170,
+      rows = !ep_96_170 %in% c("K/I", "R/T")
+    )
+    )
+  %>% tab_style(
+    style = cell_fill(color = "#ffeb3b"),
+    locations = cells_body(
+      columns = p55_p84_match,
+      rows = !p55_p84_match
+    )
+    )
+   %>% tab_style(
+    style = cell_fill(color = "#ffeb3b"),
+    locations = cells_body(
+      columns = primary_match,
+      rows = !primary_match
+    )
+    )
+  %>%  tab_options(
+    table.width = pct(100),
+    table.align = "left",
+    table.font.name = "Arial",
+    column_labels.font.size = 10,
+    table.font.size = px(10)
+  )
+ %>% cols_width(
+    trimmed_allele.test ~ pct(7),
+    ep_55 ~ pct(8),
+    ep_84 ~ pct(8),
+    ep_96_170 ~ pct(8),
+    p55_p84_match ~ pct(8),
+    primary_match ~ pct(8),
+    three_epitope_surrogates ~ pct(26),
+    two_epitope_surrogates ~ pct(26)
+  )
+  %>% tab_style(
+    style = cell_text(align = "left"),
+    locations = list(
+      cells_column_labels(everything()),
+      cells_body(everything())
+    )
+  )
+  %>% tab_style(
+    style = cell_fill(color = "#90EE90"),
+    locations = cells_body(
+      columns = trimmed_allele.test,
+      rows = trimmed_allele.test %in% HLA_prefix_remove(core_DPB1_1)
+    )
+  )
+  )
+```
